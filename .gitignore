@@ -1,0 +1,5 @@
+manuscript.txt
+episode.mp3
+.env
+__pycache__/
+*.pyc
