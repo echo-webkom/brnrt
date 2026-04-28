@@ -266,7 +266,7 @@ def generate_video(
     filter_parts: list[str] = []
 
     # Scale background to output size
-    filter_parts.append(f"[0:v]scale={W}:{H}[bg]")
+    filter_parts.append(f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[bg]")
 
     # Scale each still image to CHAR_WIDTH, then split into as many copies as
     # that character has speaking segments
