@@ -227,12 +227,8 @@ def generate_video(
 ) -> None:
     import json
     import random
-    import shutil
     import subprocess
-    import tempfile
     from collections import Counter
-
-    from PIL import Image
 
     W, H = VIDEO_SIZE
     total_duration = sum(durations)
@@ -258,128 +254,88 @@ def generate_video(
     bg_start = random.uniform(0, max(0.0, bg_duration - total_duration))
     print(f"  Using {Path(background_path).name} from {bg_start:.1f}s")
 
-    tmp_dir = Path(tempfile.mkdtemp())
-    try:
-        # Pre-render each character as an 8-frame looping MOV with alpha
-        # (4 frames talking + 4 frames still at 8 fps = 1s loop)
-        unique_chars = sorted({VOICE_TO_CHAR[v] for v, _ in segments})
-        char_movs: dict[str, Path] = {}
-        print("  Rendering character animation loops...")
-        for char in unique_chars:
-            print(f"    {char}")
-            still = Image.open(CHARACTERS_DIR / f"{char}_still.png").convert("RGBA")
-            talking = Image.open(CHARACTERS_DIR / f"{char}_talking.png").convert("RGBA")
-            char_h = int(CHAR_WIDTH * still.height / still.width)
-            still = still.resize((CHAR_WIDTH, char_h), Image.Resampling.LANCZOS)
-            talking = talking.resize((CHAR_WIDTH, char_h), Image.Resampling.LANCZOS)
-            for i, frame in enumerate([talking] * 4 + [still] * 4):
-                frame.save(tmp_dir / f"{char}_{i:04d}.png")
-            mov = tmp_dir / f"{char}.mov"
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-framerate",
-                    "8",
-                    "-i",
-                    str(tmp_dir / f"{char}_%04d.png"),
-                    "-c:v",
-                    "png",
-                    "-pix_fmt",
-                    "rgba",
-                    str(mov),
-                ],
-                check=True,
-                capture_output=True,
-            )
-            char_movs[char] = mov
+    unique_chars = sorted({VOICE_TO_CHAR[v] for v, _ in segments})
 
-        # Build ffmpeg filter complex
-        # Inputs: [0]=background, [1..N]=character MOVs, [N+1]=episode.mp3
-        char_list = unique_chars
-        char_to_inp = {char: i + 1 for i, char in enumerate(char_list)}
-        audio_inp = len(char_list) + 1
-        char_counts: Counter[str] = Counter(VOICE_TO_CHAR[v] for v, _ in segments)
+    # Build ffmpeg filter complex
+    # Inputs: [0]=background, [1..N]=character still PNGs, [N+1]=episode.mp3
+    char_list = unique_chars
+    char_to_inp = {char: i + 1 for i, char in enumerate(char_list)}
+    audio_inp = len(char_list) + 1
+    char_counts: Counter[str] = Counter(VOICE_TO_CHAR[v] for v, _ in segments)
 
-        filter_parts: list[str] = []
+    filter_parts: list[str] = []
 
-        # Scale background to output size
-        filter_parts.append(f"[0:v]scale={W}:{H}[bg]")
+    # Scale background to output size
+    filter_parts.append(f"[0:v]scale={W}:{H}[bg]")
 
-        # Loop each character MOV infinitely, scale to CHAR_WIDTH, then split into
-        # as many copies as that character has speaking segments
-        char_labels: dict[str, list[str]] = {}
-        for char in char_list:
-            inp = char_to_inp[char]
-            n = char_counts[char]
-            # loop=-1 = infinite, size=8 = 8-frame loop, start=0
+    # Scale each still image to CHAR_WIDTH, then split into as many copies as
+    # that character has speaking segments
+    char_labels: dict[str, list[str]] = {}
+    for char in char_list:
+        inp = char_to_inp[char]
+        n = char_counts[char]
+        filter_parts.append(f"[{inp}:v]scale={CHAR_WIDTH}:-2[{char}_s]")
+        if n == 1:
+            char_labels[char] = [f"{char}_s"]
+        else:
+            labels = [f"{char}_{j}" for j in range(n)]
             filter_parts.append(
-                f"[{inp}:v]loop=-1:size=8:start=0,scale={CHAR_WIDTH}:-2[{char}_s]"
+                f"[{char}_s]split={n}" + "".join(f"[{l}]" for l in labels)
             )
-            if n == 1:
-                char_labels[char] = [f"{char}_s"]
-            else:
-                labels = [f"{char}_{j}" for j in range(n)]
-                filter_parts.append(
-                    f"[{char}_s]split={n}" + "".join(f"[{l}]" for l in labels)
-                )
-                char_labels[char] = labels
+            char_labels[char] = labels
 
-        # Chain one overlay per segment with time-gated enable and wobble
-        char_usage: dict[str, int] = {char: 0 for char in char_list}
-        current = "bg"
-        t = 0.0
-        for seg_idx, ((voice_id, _), duration) in enumerate(zip(segments, durations)):
-            char = VOICE_TO_CHAR[voice_id]
-            j = char_usage[char]
-            char_usage[char] += 1
-            label = char_labels[char][j]
-            t_end = t + duration
-            x = f"({W}-w)/2+8*sin(4*t)"
-            y = f"{H}-h-80+4*sin(5*t)"
-            enable = f"between(t,{t:.3f},{t_end:.3f})"
-            out = f"v{seg_idx}"
-            filter_parts.append(
-                f"[{current}][{label}]overlay=x='{x}':y='{y}':enable='{enable}'[{out}]"
-            )
-            current = out
-            t = t_end
+    # Chain one overlay per segment with time-gated enable and wobble
+    char_usage: dict[str, int] = {char: 0 for char in char_list}
+    current = "bg"
+    t = 0.0
+    for seg_idx, ((voice_id, _), duration) in enumerate(zip(segments, durations)):
+        char = VOICE_TO_CHAR[voice_id]
+        j = char_usage[char]
+        char_usage[char] += 1
+        label = char_labels[char][j]
+        t_end = t + duration
+        x = f"({W}-w)/2+8*sin(4*t)"
+        y = f"{H}-h-80+4*sin(5*t)"
+        enable = f"between(t,{t:.3f},{t_end:.3f})"
+        out = f"v{seg_idx}"
+        filter_parts.append(
+            f"[{current}][{label}]overlay=x='{x}':y='{y}':enable='{enable}'[{out}]"
+        )
+        current = out
+        t = t_end
 
-        filter_complex = ";".join(filter_parts)
+    filter_complex = ";".join(filter_parts)
 
-        # Assemble and run ffmpeg with VideoToolbox hardware encoding
-        print("  Encoding (hardware accelerated)...")
-        cmd: list[str] = ["ffmpeg", "-y"]
-        cmd += [
-            "-ss",
-            f"{bg_start:.3f}",
-            "-t",
-            f"{total_duration:.3f}",
-            "-i",
-            background_path,
-        ]
-        for char in char_list:
-            cmd += ["-i", str(char_movs[char])]
-        cmd += ["-i", AUDIO_OUTPUT_FILE]
-        cmd += [
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            f"[{current}]",
-            "-map",
-            f"{audio_inp}:a",
-            "-c:v",
-            "h264_videotoolbox",
-            "-c:a",
-            "aac",
-            "-t",
-            f"{total_duration:.3f}",
-            VIDEO_OUTPUT_FILE,
-        ]
-        subprocess.run(cmd, check=True)
-
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    # Assemble and run ffmpeg with VideoToolbox hardware encoding
+    print("  Encoding (hardware accelerated)...")
+    cmd: list[str] = ["ffmpeg", "-y"]
+    cmd += [
+        "-ss",
+        f"{bg_start:.3f}",
+        "-t",
+        f"{total_duration:.3f}",
+        "-i",
+        background_path,
+    ]
+    for char in char_list:
+        cmd += ["-loop", "1", "-i", str(CHARACTERS_DIR / f"{char}_still.png")]
+    cmd += ["-i", AUDIO_OUTPUT_FILE]
+    cmd += [
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        f"[{current}]",
+        "-map",
+        f"{audio_inp}:a",
+        "-c:v",
+        "h264_videotoolbox",
+        "-c:a",
+        "aac",
+        "-t",
+        f"{total_duration:.3f}",
+        VIDEO_OUTPUT_FILE,
+    ]
+    subprocess.run(cmd, check=True)
 
 
 def save_output(dialog: str) -> None:
