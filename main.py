@@ -43,6 +43,7 @@ VIDEO_SIZE = (1080, 1920)
 CHAR_WIDTH = 480
 TALKING_INTERVAL = 0.15
 
+
 SYSTEM_PROMPT = """You are a comedy writer generating a Family Guy-style TV dialog script.
 
 ## Characters
@@ -108,7 +109,7 @@ def parse_since(since_str: str) -> datetime:
 
 def fetch_commits(
     owner: str, repo: str, since_iso: str, headers: dict[str, str]
-) -> list[Any]:
+) -> list[Any]:  # pyright: ignore[reportExplicitAny]
     url = f"https://api.github.com/repos/{owner}/{repo}/commits"
     params = {"since": since_iso, "per_page": 100}
     resp = requests.get(url, headers=headers, params=params, timeout=20)
@@ -123,12 +124,14 @@ def fetch_commits(
         return []
     commits = resp.json()
     # filter out merge commits
-    return [c for c in commits if not c["commit"]["message"].startswith("Merge")]
+    return [
+        c for c in commits if not c["commit"]["message"].startswith("Merge")
+    ].reverse()
 
 
 def fetch_commit_detail(
     owner: str, repo: str, sha: str, headers: dict[str, str]
-) -> Any:
+) -> Any:  # pyright: ignore[reportExplicitAny]
     url = f"https://api.github.com/repos/{owner}/{repo}/commits/{sha}"
     resp = requests.get(url, headers=headers, timeout=20)
     if resp.status_code != 200:
@@ -137,7 +140,10 @@ def fetch_commit_detail(
 
 
 def build_repo_summary(
-    owner: str, repo: str, commits: list[Any], headers: dict[str, str]
+    owner: str,
+    repo: str,
+    commits: list[Any],  # pyright: ignore[reportExplicitAny]
+    headers: dict[str, str],
 ) -> str:
     lines = [f"## {repo} ({len(commits)} commits)"]
     for commit in commits[:10]:
@@ -220,6 +226,14 @@ def generate_audio(segments: list[tuple[str, str]], fish_key: str) -> list[float
     return durations
 
 
+def _srt_time(t: float) -> str:
+    ms = int(t * 1000)
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1_000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
 def generate_video(
     segments: list[tuple[str, str]],
     durations: list[float],
@@ -266,7 +280,9 @@ def generate_video(
     filter_parts: list[str] = []
 
     # Scale background to output size
-    filter_parts.append(f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[bg]")
+    filter_parts.append(
+        f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[bg]"
+    )
 
     # Scale each still image to CHAR_WIDTH, then split into as many copies as
     # that character has speaking segments
@@ -280,7 +296,7 @@ def generate_video(
         else:
             labels = [f"{char}_{j}" for j in range(n)]
             filter_parts.append(
-                f"[{char}_s]split={n}" + "".join(f"[{l}]" for l in labels)
+                f"[{char}_s]split={n}" + "".join(f"[{label}]" for label in labels)
             )
             char_labels[char] = labels
 
@@ -296,13 +312,40 @@ def generate_video(
         t_end = t + duration
         x = f"({W}-w)/2+8*sin(4*t)"
         y = f"{H}-h-80+4*sin(5*t)"
-        enable = f"between(t,{t:.3f},{t_end:.3f})"
+        enable = f"gte(t\\,{t:.3f})*lte(t\\,{t_end:.3f})"
         out = f"v{seg_idx}"
         filter_parts.append(
-            f"[{current}][{label}]overlay=x='{x}':y='{y}':enable='{enable}'[{out}]"
+            f"[{current}][{label}]overlay=x='{x}':y='{y}':enable={enable}[{out}]"
         )
         current = out
         t = t_end
+
+    # Write SRT and burn in via subtitles filter (avoids drawtext escaping issues)
+    srt_path = Path("subtitles.srt").resolve()
+    t = 0.0
+    entry = 1
+    with open(srt_path, "w", encoding="utf-8") as f:
+        for (_, text), duration in zip(segments, durations):
+            clean = re.sub(r"^\(\w+\)\s*", "", text)
+            words = clean.split()
+            if not words:
+                t += duration
+                continue
+            word_dur = duration / len(words)
+            for word in words:
+                t_end = t + word_dur
+                f.write(f"{entry}\n{_srt_time(t)} --> {_srt_time(t_end)}\n{word}\n\n")
+                entry += 1
+                t = t_end
+    style = (
+        "FontName=Impact,FontSize=72,PrimaryColour=&H00FFFFFF,"
+        "OutlineColour=&H00000000,BorderStyle=1,Outline=6,"
+        "Alignment=2,MarginV=768"
+    )
+    filter_parts.append(
+        f"[{current}]subtitles='{srt_path}':force_style='{style}'[subs]"
+    )
+    current = "subs"
 
     filter_complex = ";".join(filter_parts)
 
@@ -327,6 +370,7 @@ def generate_video(
         f"[{current}]",
         "-map",
         f"{audio_inp}:a",
+        "-r", "30",
         "-c:v",
         "h264_videotoolbox",
         "-c:a",
