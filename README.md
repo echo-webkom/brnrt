@@ -35,4 +35,13 @@ python main.py --since "3 days ago"
 
 Du kan bruke flagget `--no-tts` for å bare generere manuscriptet.
 
-Output lagres i `manuscript.txt`.
+For å generere video, pass en bakgrunnsvideofil. Et tilfeldig segment av videoen brukes:
+
+```bash
+python main.py --background background-videos/minecraft-parkour.mp4
+```
+
+Output:
+- `manuscript.txt` — dialogscriptet
+- `episode.mp3` — lydsporet
+- `episode.mp4` — videoen (kun om `--background` er gitt)

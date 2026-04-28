@@ -1,5 +1,10 @@
 manuscript.txt
 episode.mp3
+episode.mp4
 .env
 __pycache__/
 *.pyc
+
+characters/
+background-videos/
+typings/
